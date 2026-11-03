@@ -11,7 +11,7 @@ from simulator import Simulator
 def parse_args():
     p = argparse.ArgumentParser(description="星地算力路由仿真器 v5")
     p.add_argument("--config", default="config.yaml")
-    p.add_argument("--scenario", type=int, choices=[1, 2, 3], default=None)
+    p.add_argument("--scenario", type=int, choices=[1, 2, 3, 4], default=None)
     p.add_argument("--strategy", choices=["latency", "balance", "energy"], default=None)
     p.add_argument("--solver", choices=["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7"], default=None)
     p.add_argument("--t-end", type=float, default=None)

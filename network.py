@@ -215,6 +215,8 @@ def scenario_config(cfg: dict, scenario: int):
         eligible = {"LEO"}
     elif scenario == 2:
         eligible = {"LEO", "EDGE", "DC"}
+    elif scenario == 4:
+        eligible = {"LEO", "DC"}          # LEO 星上算力 + 地面算力中心
     else:
         eligible = {"LEO", "GEO"}
     return set(shells), use_geo, ground_form, eligible
@@ -238,7 +240,7 @@ def select_nodes(all_nodes: List[Node], cfg: dict, scenario: int) -> Tuple[List[
             if ground_form in ("edge_access", "compute_only"):
                 out.append(n)
         elif n.type == NodeType.DC:
-            if ground_form in ("edge_access", "compute_only") and use_dc:
+            if ground_form in ("edge_access", "compute_only", "dc_only") and use_dc:
                 out.append(n)
     return out, eligible
 

@@ -42,7 +42,7 @@ def main():
     ap = argparse.ArgumentParser(description="单业务、整时间片时长四轮对照实验")
     ap.add_argument("--config", default=str(root / "config.yaml"))
     ap.add_argument("--out", default=str(root / "results" / "single_biz"))
-    ap.add_argument("--scenario", type=int, choices=[1, 2, 3], default=None)
+    ap.add_argument("--scenario", type=int, choices=[1, 2, 3, 4], default=None)
     ap.add_argument("--strategy", choices=["latency", "balance", "energy"], default=None)
     ap.add_argument("--solver", choices=["S0", "S1", "S2", "S3", "S4", "S5"], default=None)
     ap.add_argument("--t-end", type=float, default=None)

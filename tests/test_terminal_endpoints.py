@@ -116,6 +116,22 @@ class WalkerConstellationTest(unittest.TestCase):
         self.assertGreaterEqual(hit / n, 0.99)
 
 
+class Scenario4Test(unittest.TestCase):
+    def test_scenario4_leo_and_dc_only(self):
+        # 大论文第二个 idea:终端 + LEO + 地面算力中心,无 GEO/EDGE/ACCESS
+        cfg = load_cfg()
+        snap = build_snapshot(0, Simulator(cfg, scenario=4).all_nodes, cfg, 4)
+        types = {n.type for n in snap.nodes.values()}
+        self.assertEqual(types, {NodeType.LEO, NodeType.DC})
+        self.assertEqual(sum(n.type == NodeType.LEO for n in snap.nodes.values()), 500)
+        self.assertEqual(snap.compute_eligible, {"LEO", "DC"})
+        # 每个 DC 都能经星地链路接入卫星
+        adj = snap.adj()
+        for n in snap.nodes.values():
+            if n.type == NodeType.DC:
+                self.assertTrue(any(snap.nodes[v].type == NodeType.LEO for v in adj[n.id]), n.id)
+
+
 class NoTerminalTransitTest(unittest.TestCase):
     def test_solvers_never_relay_through_terminal(self):
         cfg = load_cfg()

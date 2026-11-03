@@ -4,7 +4,7 @@
 # ============================================================
 
 simulation:
-  scenario: 1            # 1: 500 LEO | 2: 500 LEO+EDGE+DC | 3: 2x500 LEO+6 GEO
+  scenario: 1            # 1: 500 LEO | 2: 500 LEO+EDGE+DC | 3: 2x500 LEO+6 GEO | 4: 500 LEO+DC(第二个idea)
   strategy: latency      # latency | balance | energy  (每次只用一个)
   solver: S1             # S0 | S1 | S2 | S3 | S4 | S5
   t_start_sec: 0
@@ -24,13 +24,15 @@ constellation:
     count: 6
     longitudes_deg: [0, 60, 120, 180, -120, -60]
   # 每场景启用哪些壳层 + 是否启用 GEO / 地面算力
+  # 场景4(大论文第二个idea):终端 + LEO(L1) + 地面算力中心(DC),无 GEO/EDGE/ACCESS
   scenario_shells:
     1: [L1]
     2: [L1]
     3: [L1, L2]
-  scenario_geo:    {1: false, 2: false, 3: true}
-  scenario_ground: {1: none, 2: compute_only, 3: none}
-  scenario_max_concurrency: {1: 200, 2: 250, 3: 500}   # 标定到达量用的参考并发
+    4: [L1]
+  scenario_geo:    {1: false, 2: false, 3: true, 4: false}
+  scenario_ground: {1: none, 2: compute_only, 3: none, 4: dc_only}
+  scenario_max_concurrency: {1: 200, 2: 250, 3: 500, 4: 250}   # 标定到达量用的参考并发
   enforce_max_concurrency: false   # false:超过上限也正常服务;true:达到上限拒绝新任务
   allow_cross_shell_isl: true
 
