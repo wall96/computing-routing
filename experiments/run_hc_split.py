@@ -34,9 +34,12 @@ COMPONENTS = ["uplink_prop_ms", "uplink_tx_ms", "split_overhead_ms", "isl_prop_m
               "compute_ms", "down_prop_ms", "down_tx_ms"]
 
 
-def variant_cfg(base_cfg, solver, max_splits):
+OBJ = {"latency": "total_ms", "energy": "energy_kJ", "balance": "max_util_%"}   # 各策略的目标列
+
+
+def variant_cfg(base_cfg, solver, max_splits, strategy="latency"):
     cfg = copy.deepcopy(base_cfg)
-    cfg["simulation"].update(solver=solver, strategy="latency")
+    cfg["simulation"].update(solver=solver, strategy=strategy)
     cfg["algorithm"].setdefault("split", {})["max_splits"] = max_splits
     return cfg
 
@@ -75,10 +78,17 @@ def components(snap, task, alloc, coef):
     return best
 
 
-def isolated(base_cfg, scenario, t_end):
+def max_util(snap, alloc):
+    """本任务用到的算力节点中,加上本任务后利用率的最大值(%)。"""
+    return 100 * max((snap.nodes[nid].capacity_total - snap.nodes[nid].capacity_remain + rate)
+                     / snap.nodes[nid].capacity_total for nid, (rate, _) in alloc.node_loads().items())
+
+
+def isolated(base_cfg, scenario, t_end, strategy="latency"):
     coef = float(base_cfg["algorithm"].get("split", {}).get("overhead_s_per_Tbit", 0.01))
-    sim = Simulator(variant_cfg(base_cfg, "S0", 0), scenario=scenario)
-    solvers = {lab: make_solver(name, variant_cfg(base_cfg, name, ms)) for lab, name, ms in VARIANTS}
+    sim = Simulator(variant_cfg(base_cfg, "S0", 0, strategy), scenario=scenario)
+    solvers = {lab: make_solver(name, variant_cfg(base_cfg, name, ms, strategy))
+               for lab, name, ms in VARIANTS}
     rows, slot = [], float(base_cfg["simulation"]["slot_sec"])
     for i in range(int(t_end // slot)):
         t = i * slot
@@ -96,11 +106,15 @@ def isolated(base_cfg, scenario, t_end):
                 for lk in snap.links.values():
                     lk.reset_bw()
                 t0 = time.perf_counter()
-                a = solver.solve(snap, tk, "latency")
+                a = solver.solve(snap, tk, strategy)
                 row[f"{lab}|solve_ms"] = (time.perf_counter() - t0) * 1000
                 if a is None:
                     row[f"{lab}|total_ms"] = ""
                     continue
+                row[f"{lab}|energy_kJ"] = a.energy_total_J / 1e3
+                row[f"{lab}|compute_kJ"] = a.energy_compute_J / 1e3
+                row[f"{lab}|tx_kJ"] = a.energy_tx_J / 1e3
+                row[f"{lab}|max_util_%"] = max_util(snap, a)
                 row[f"{lab}|splits"] = max(1, len(a.splits))
                 row[f"{lab}|shares"] = json.dumps([round(s.share, 4) for s in a.splits])
                 for k, v in components(snap, tk, a, coef).items():
@@ -114,13 +128,17 @@ def q(xs, p):
     return xs[min(len(xs) - 1, int(round(p * (len(xs) - 1))))]
 
 
-def summarize_isolated(rows):
+def summarize_isolated(rows, strategy="latency"):
     out = []
+    obj = OBJ[strategy]
     for lab, _, _ in VARIANTS:
         ok = [r for r in rows if r.get(f"{lab}|total_ms", "") != ""]
         if not ok:
             out.append({"variant": lab, "tasks": len(rows), "feasible": 0})
             continue
+        base_ok = [r for r in ok if r.get(f"单节点最优|{obj}", "") != ""]
+        obj_gain = [1 - r[f"{lab}|{obj}"] / r[f"单节点最优|{obj}"] for r in base_ok
+                    if r[f"单节点最优|{obj}"] > 0]
         tot = [r[f"{lab}|total_ms"] for r in ok]
         sp = [r[f"{lab}|splits"] for r in ok]
         both = [r for r in ok if r.get("单节点最优|total_ms", "") != ""]
@@ -141,7 +159,15 @@ def summarize_isolated(rows):
                    r["单节点最优|total_ms"] - r[f"{lab}|total_ms"] for r in split_rows) if split_rows else 0.0,
                "splits_mean": statistics.mean(sp), "splits_max": max(sp),
                "splits_dist": json.dumps(dict(sorted(Counter(sp).items()))),
-               "solve_ms_mean": statistics.mean(r[f"{lab}|solve_ms"] for r in rows)}
+               "solve_ms_mean": statistics.mean(r[f"{lab}|solve_ms"] for r in rows),
+               "energy_mean_kJ": statistics.mean(r[f"{lab}|energy_kJ"] for r in ok),
+               "compute_energy_mean_kJ": statistics.mean(r[f"{lab}|compute_kJ"] for r in ok),
+               "tx_energy_mean_kJ": statistics.mean(r[f"{lab}|tx_kJ"] for r in ok),
+               "max_util_mean_%": statistics.mean(r[f"{lab}|max_util_%"] for r in ok),
+               "max_util_p95_%": q([r[f"{lab}|max_util_%"] for r in ok], .95),
+               "objective": obj,
+               "obj_vs_single_mean_%": 100 * statistics.mean(obj_gain) if obj_gain else float("nan"),
+               "delay_over_budget": sum(r[f"{lab}|total_ms"] > 200 + 1e-6 for r in ok)}
         for k in COMPONENTS:
             rec[f"{k}_mean"] = statistics.mean(r[f"{lab}|{k}"] for r in ok)
         out.append(rec)
@@ -149,8 +175,13 @@ def summarize_isolated(rows):
 
 
 def compute_util(sim, m):
-    """每片各卫星算力占用(拆分时按子包份额分摊到各节点)。"""
+    """每片各卫星算力占用(拆分时按子包份额分摊到各节点)。
+
+    返回 (峰值单星利用率%, 峰值承载卫星数, 每片最忙单星利用率的平均%, 每片全体 LEO 利用率标准差的平均%)。
+    """
     cap = {n.id: n.capacity_total for n in sim.all_nodes if n.capacity_total > 0}
+    shells = set(sim.cfg["constellation"]["scenario_shells"][sim.scenario])
+    leo = [n.id for n in sim.all_nodes if n.type.value == "LEO" and n.shell in shells]
     by_t = defaultdict(lambda: defaultdict(float))
     for r in m._allocation_history:
         splits = json.loads(r["splits_json"]) if r.get("splits_json") else []
@@ -161,13 +192,15 @@ def compute_util(sim, m):
             by_t[r["t_alloc"]][r["compute_node"]] += r["compute_rate_used"]
     peak_sat = max(max(v / cap[n] for n, v in load.items()) for load in by_t.values())
     peak_busy = max(len(load) for load in by_t.values())
-    return 100 * peak_sat, peak_busy
+    slot_max = [max(v / cap[n] for n, v in load.items()) for load in by_t.values()]
+    slot_std = [statistics.pstdev([load.get(n, 0.0) / cap[n] for n in leo]) for load in by_t.values()]
+    return 100 * peak_sat, peak_busy, 100 * statistics.mean(slot_max), 100 * statistics.mean(slot_std)
 
 
-def full_sim(base_cfg, scenario, t_end):
+def full_sim(base_cfg, scenario, t_end, strategy="latency"):
     out = []
     for lab, name, ms in VARIANTS:
-        cfg = variant_cfg(base_cfg, name, ms)
+        cfg = variant_cfg(base_cfg, name, ms, strategy)
         cfg["simulation"]["t_end_sec"] = t_end
         sim = Simulator(cfg, scenario=scenario)
         t0 = time.perf_counter()
@@ -181,7 +214,8 @@ def full_sim(base_cfg, scenario, t_end):
         d_init = [r["max_delay_ms"] for r in init]
         d_all = [r["max_delay_ms"] for r in hist]
         sp = [r["n_splits"] for r in hist]
-        peak_sat, peak_busy = compute_util(sim, m)
+        peak_sat, peak_busy, slot_max, slot_std = compute_util(sim, m)
+        e_init = [r["energy_total_J"] / 1e3 for r in init]
         out.append({
             "variant": lab, "tasks": len(m.attempts), "accepted": len(init),
             "rejected": len(m.rejects), "dropped": len(m.dropped_ids),
@@ -193,6 +227,8 @@ def full_sim(base_cfg, scenario, t_end):
             "splits_mean": statistics.mean(sp), "splits_max": max(sp),
             "migrations": m.migrations, "peak_concurrency": m.max_concurrency,
             "peak_sat_util_%": peak_sat, "peak_busy_sats": peak_busy,
+            "slot_max_util_mean_%": slot_max, "slot_util_std_mean_%": slot_std,
+            "init_energy_mean_kJ": statistics.mean(e_init),
             "solve_ms_mean": statistics.mean(m.solve_times_ms),
             "solve_ms_p95": q(m.solve_times_ms, .95), "wall_s": time.perf_counter() - t0,
         })
@@ -220,25 +256,28 @@ def main():
     ap.add_argument("--out", default=str(ROOT / "results" / "hc_split"))
     ap.add_argument("--omega", type=float, default=None, help="额外跑一组 isolated,HC 每 bit 计算量取该值")
     ap.add_argument("--skip-sim", action="store_true")
+    ap.add_argument("--strategy", choices=list(OBJ), default="latency",
+                    help="latency 时延最小 / energy 能耗最小 / balance 负载均衡")
     args = ap.parse_args()
     OUT = args.out
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     base_cfg = hc_only(yaml.safe_load(open(args.config, encoding="utf-8")))
+    st = args.strategy
 
-    rows = isolated(base_cfg, args.scenario, args.t_end)
+    rows = isolated(base_cfg, args.scenario, args.t_end, st)
     write_csv(out / "isolated_tasks.csv", rows)
-    summ = summarize_isolated(rows)
+    summ = summarize_isolated(rows, st)
     write_csv(out / "isolated_summary.csv", summ)
     if args.omega:
         cfg2 = copy.deepcopy(base_cfg)
         cfg2["traffic"]["qos"]["HC"]["cycles_per_bit_base"] = args.omega
-        rows2 = isolated(cfg2, args.scenario, args.t_end)
+        rows2 = isolated(cfg2, args.scenario, args.t_end, st)
         write_csv(out / f"isolated_tasks_omega{int(args.omega)}.csv", rows2)
-        write_csv(out / f"isolated_summary_omega{int(args.omega)}.csv", summarize_isolated(rows2))
+        write_csv(out / f"isolated_summary_omega{int(args.omega)}.csv", summarize_isolated(rows2, st))
     if not args.skip_sim:
-        write_csv(out / "sim_summary.csv", full_sim(base_cfg, args.scenario, args.t_end))
+        write_csv(out / "sim_summary.csv", full_sim(base_cfg, args.scenario, args.t_end, st))
     json.dump({"scenario": args.scenario, "t_end": args.t_end, "omega_extra": args.omega,
-               "split": base_cfg["algorithm"].get("split", {})},
+               "strategy": st, "split": base_cfg["algorithm"].get("split", {})},
               open(out / "run_meta.json", "w"), indent=2, ensure_ascii=False)
     print(f"结果写入 {out}/")
 

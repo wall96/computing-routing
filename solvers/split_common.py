@@ -7,6 +7,12 @@
   d_k = 上行传播 + 整包上行传输 + 拆分开销 + 星间传播 + 固定处理 + max_j 后段传播   (与 x 无关)
   a_k = 整包星间传输 + 整包计算 + max_j 整包后段传输                               (与 x 成正比)
 传输按直通转发取路径瓶颈速率:比特 / min_e 速率_e。
+
+三种策略(同一套候选、拆分规则和精确校验,只是"每份分多少"的标准不同):
+  latency  min 最晚子包到达时间
+  energy   min 总能耗 = 上行能耗(拆分无关) + Σ x_k · e_var_k,  s.t. 每份到达 ≤ 时延预算
+  balance  min 加上本任务后各算力节点利用率的最大值 max_k (util_k + du_k · x_k),  s.t. 同上
+energy/balance 下时延是约束:d_k + a_k · x_k ≤ 预算 → x_k ≤ (预算 − d_k) / a_k。
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -14,7 +20,7 @@ from heapq import heappush, heappop
 from typing import Dict, List, Optional, Tuple
 
 from models import Node, NodeType, Snapshot, Task
-from energy import compute_ms_per_share, compute_power_W
+from energy import compute_ms_per_share, compute_power_W, compute_energy_J, path_tx_energy_J
 from solvers import base
 from solvers.base import INF
 
@@ -35,6 +41,11 @@ class Cand:
     node_cap: float           # 算力/功率允许的最大比例
     bw_cap: float             # 带宽允许的最大比例(单独使用该路径时)
     branch: str               # 拆分后的第一跳(接入卫星本身计算时为 access)
+    # energy / balance 策略用
+    e_up: float = 0.0         # 上行整包传输能耗 J(同一拆分点下各候选相同,与拆分无关)
+    e_var: float = 0.0        # 比例部分能耗 J/单位比例:计算 + 星间 + 后段传输
+    util: float = 0.0         # 算力节点当前利用率
+    du: float = 0.0           # 整个任务放在该节点时增加的利用率
 
     @property
     def isl(self) -> List[str]:
@@ -156,6 +167,10 @@ def _make_cand(snapshot, task, n, pre, access, head, post, enforce_energy) -> Op
     for (u, v), need in base.compute_bw_per_link(task, isl, posts).items():
         if need > 0:
             bw_cap = min(bw_cap, snapshot.get_link(u, v).bw_remain_mbps / need)
+    D0 = task.data_volume_bits
+    up = pre[:pre.index(access) + 1]
+    e_var = (compute_energy_J(n, task.cycles_total) + path_tx_energy_J(snapshot, isl, D0)
+             + sum(path_tx_energy_J(snapshot, p, D0 * rho) for p in posts))
     c = Cand(node=n, pre=pre, posts=posts, access=access, head=head,
              prop_isl=base.path_delay(snapshot, isl),
              prop_posts=[base.path_delay(snapshot, p) for p in posts],
@@ -163,7 +178,10 @@ def _make_cand(snapshot, task, n, pre, access, head, post, enforce_energy) -> Op
              tx_isl=_bottleneck_tx_ms(snapshot, isl, D),
              tx_posts=[_bottleneck_tx_ms(snapshot, p, D * rho) for p in posts],
              node_cap=node_cap, bw_cap=bw_cap,
-             branch=isl[1] if len(isl) > 1 else access)
+             branch=isl[1] if len(isl) > 1 else access,
+             e_up=path_tx_energy_J(snapshot, up, D0), e_var=e_var,
+             util=max(0.0, 1.0 - n.capacity_remain / n.capacity_total),
+             du=task.compute_rate / n.capacity_total)
     if c.d < task.delay_budget_ms and c.cap > 1e-9:
         return c
     return None
@@ -180,30 +198,71 @@ def try_build(snapshot, task, cands: List[Cand], shares, strategy, solver_name, 
                                        enforce_energy, split_coef)
 
 
+def delay_cap(c: Cand, budget: float) -> float:
+    """时延预算允许该候选分到的最大比例:d + a·x ≤ 预算。"""
+    if c.d >= budget:
+        return 0.0
+    return INF if c.a <= 0 else (budget - c.d) / c.a
+
+
+def objective(snapshot: Snapshot, alloc, strategy: str) -> float:
+    """按策略的精确目标值(越小越好),用于比较拆分与不拆分。"""
+    if strategy == "latency":
+        return alloc.max_delay_ms
+    if strategy == "energy":
+        return alloc.energy_total_J
+    # balance:加上本任务后,本任务用到的算力节点中利用率的最大值
+    worst = 0.0
+    for nid, (rate, _) in alloc.node_loads().items():
+        n = snapshot.nodes[nid]
+        worst = max(worst, (n.capacity_total - n.capacity_remain + rate) / n.capacity_total)
+    return worst
+
+
+def better(snapshot, a, b, strategy: str = "latency", min_gain_ms: float = 0.0) -> bool:
+    """a(拆分)是否比 b(不拆分)更好。latency 下要好出 min_gain_ms 以上。"""
+    if a is None:
+        return False
+    if b is None:
+        return True
+    if strategy == "latency":
+        return a.max_delay_ms < b.max_delay_ms - min_gain_ms
+    oa, ob = objective(snapshot, a, strategy), objective(snapshot, b, strategy)
+    return oa < ob * (1 - 1e-9) - 1e-12
+
+
 def best_single(snapshot, task, groups: Dict[str, List[Cand]], strategy, solver_name,
                 enforce_energy, tries: int = 30):
-    """不拆分的最优单节点:直通转发,按精确单路径时延升序逐个校验。"""
+    """不拆分的最优单节点:直通转发。
+
+    latency:按精确单路径时延升序;energy:按总能耗升序;balance:按放入后的利用率升序。
+    energy/balance 先剔除超出时延预算的候选。逐个精确校验,返回第一个可行的。
+    """
     seen, ranked = set(), []
     for cands in groups.values():
         for c in cands:
-            if c.node.id in seen or c.cap < 1.0 - 1e-9:
+            if c.cap < 1.0 - 1e-9:
                 continue
-            seen.add(c.node.id)
+            if strategy == "latency":
+                if c.node.id in seen:
+                    continue
+                seen.add(c.node.id)
             delay = base.evaluate_splits(snapshot, task, [(c.node, 1.0, c.pre, c.posts)])[0]
-            ranked.append((delay, c.node.id, c))
-    ranked.sort(key=lambda r: (r[0], r[1]))
-    for _, _, c in ranked[:tries]:
+            if strategy == "latency":
+                key = (delay, c.node.id)
+            elif delay > task.delay_budget_ms:
+                continue
+            elif strategy == "energy":
+                key = (c.e_up + c.e_var, delay, c.node.id)
+            else:
+                key = (c.util + c.du, delay, c.node.id)
+            ranked.append((key, c))
+    ranked.sort(key=lambda r: r[0])
+    for _, c in ranked[:tries]:
         alloc = try_build(snapshot, task, [c], [1.0], strategy, solver_name, enforce_energy)
         if alloc is not None:
             return alloc
     return None
-
-
-def better(a, b, min_gain_ms: float = 0.0):
-    """a(拆分)是否比 b(不拆分)好出 min_gain_ms 以上。"""
-    if a is None:
-        return False
-    return b is None or a.max_delay_ms < b.max_delay_ms - min_gain_ms
 
 
 def split_settings(acfg: dict):
@@ -212,6 +271,9 @@ def split_settings(acfg: dict):
             float(s.get("min_gain_ms", 0.0)), int(s.get("max_access", 3)))
 
 
-def require_latency(strategy: str, name: str):
-    if strategy != "latency":
-        raise ValueError(f"{name} 目前只实现 latency 策略(最小化最晚子包到达时间),收到 {strategy}")
+STRATEGIES = ("latency", "energy", "balance")
+
+
+def check_strategy(strategy: str, name: str):
+    if strategy not in STRATEGIES:
+        raise ValueError(f"{name} 支持的策略为 {STRATEGIES},收到 {strategy}")

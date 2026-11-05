@@ -125,12 +125,14 @@ compute_power_budget_W:
   ACCESS: 0.0
 
 # ===================== 链路每比特能耗 β_e (J/bit) =====================
+# 2026-11 重新标定:带宽提升后按"发射功率不变"折算,β_新 = β_原 × 原带宽 / 新带宽
+# (原值对应 ISL 10G / LEO-GEO 2G / SGL 1G 下的等效功率 35 W / 80 W / 50 W / 120 W;TER 带宽未变)
 energy_link_beta_J_per_bit:
   TER:          1.5e-10
-  ISL_LEO_LEO:  3.5e-9
-  ISL_LEO_GEO:  4.0e-8
-  SGL_LEO:      5.0e-8
-  SGL_GEO:      1.2e-7
+  ISL_LEO_LEO:  3.5e-10      # 原 3.5e-9 @10 Gbps  → 100 Gbps
+  ISL_LEO_GEO:  4.0e-9       # 原 4.0e-8 @2 Gbps   → 20 Gbps
+  SGL_LEO:      1.6666666666666667e-9   # 原 5.0e-8 @1 Gbps → 30 Gbps
+  SGL_GEO:      4.0e-9       # 原 1.2e-7 @1 Gbps   → 30 Gbps
 
 # ===================== 链路参数(标称) =====================
 # 按 HC 1~10 Gbps 标定:SGL 低仰角只剩 sgl_rate_floor=0.4,标称 30 Gbps → 最差仍有 12 Gbps;

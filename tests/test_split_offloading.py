@@ -39,8 +39,7 @@ def snap(nodes, links):
     return Snapshot(0, ns, ls, {'LEO'}, endpoint_only={n.id for n in nodes if n.type == NodeType.TERMINAL})
 
 
-def task(packet=D, budget=500.0, omega=3000):
-    rate = 10e6
+def task(packet=D, budget=500.0, omega=3000, rate=10e6):
     return Task('T', 'A', ['B'], BizType.HC, 3, 'persist', rate / 1e6, budget, .01, omega, 12000, 0, 60,
                 RHO, cycles_total=rate * omega * 60, data_volume_bits=rate * 60,
                 compute_rate=rate * omega, packet_bits=packet)
@@ -143,9 +142,69 @@ class SatelliteSplitTest(unittest.TestCase):
         led.release(s, a)
         self.assertEqual(before, snapshot_state())
 
-    def test_only_latency_strategy(self):
+    def test_unknown_strategy_rejected(self):
         with self.assertRaises(ValueError):
-            make_solver('S6', cfg()).solve(fanout(), task(), 'energy')
+            make_solver('S6', cfg()).solve(fanout(), task(), 'foo')
+
+
+def solve_st(name, s, t, strategy, **split):
+    return make_solver(name, cfg(**split)).solve(s, t, strategy)
+
+
+class EnergyBalanceTest(unittest.TestCase):
+    def test_energy_no_split_when_one_node_fits(self):
+        # 计算能耗与节点无关(η 相同),拆分只会多走链路:一个节点装得下就不拆
+        s, t = fanout(), task()
+        for name in ('S6', 'S7'):
+            a = solve_st(name, s, t, 'energy')
+            self.assertEqual(a.splits, [], name)
+            self.assertLessEqual(a.max_delay_ms, t.delay_budget_ms, name)
+
+    def test_energy_picks_cheapest_path(self):
+        # c3 的星间链路每 bit 能耗低(但更慢):energy 选 c3,latency 不选
+        s, t = fanout(), task()
+        s.get_link('g', 'c3').beta = 1e-12
+        for name in ('S6', 'S7'):
+            e = solve_st(name, s, t, 'energy')
+            self.assertEqual(e.compute_node, 'c3', name)
+            lat = solve_st(name, s, t, 'latency', max_splits=1)
+            self.assertNotEqual(lat.compute_node, 'c3', name)
+            self.assertLess(e.energy_total_J, lat.energy_total_J, name)
+
+    def test_energy_splits_only_when_capacity_forces(self):
+        # 1 Gbps × 3000 op/bit = 3 TFLOPS;每个节点只装得下 60%(计算时延仍在预算内)
+        s, t = fanout(cap=0.6 * 1e9 * 3000), task(rate=1e9)
+        for name in ('S6', 'S7'):
+            self.assertIsNone(solve_st(name, s, t, 'energy', max_splits=1), name)
+            a = solve_st(name, s, t, 'energy')
+            self.assertEqual(len(a.splits), 2, name)      # 恰好 2 份:装满最便宜的再补
+            self.assertLessEqual(a.max_delay_ms, t.delay_budget_ms, name)
+
+    def test_balance_equalizes_utilization(self):
+        s, t = fanout(), task()
+        for name in ('S6', 'S7'):
+            a = solve_st(name, s, t, 'balance')
+            self.assertEqual(len(a.splits), 3, name)
+            u = [(x.compute_rate_used) / s.nodes[x.node].capacity_total for x in a.splits]
+            self.assertAlmostEqual(max(u), min(u), places=9)
+            one = solve_st(name, s, t, 'balance', max_splits=1)
+            self.assertLess(max(u), one.compute_rate_used / s.nodes[one.compute_node].capacity_total)
+
+    def test_balance_avoids_loaded_node(self):
+        s, t = fanout(), task()
+        n = s.nodes['c1']
+        n.capacity_remain = 0.5 * n.capacity_total       # c1 已 50% 忙
+        for name in ('S6', 'S7'):
+            a = solve_st(name, s, t, 'balance')
+            self.assertNotIn('c1', {x.node for x in a.splits}, name)
+
+    def test_strategies_respect_delay_budget(self):
+        s, t = fanout(), task(budget=40.0)
+        for name in ('S6', 'S7'):
+            for st in ('energy', 'balance'):
+                a = solve_st(name, s, t, st)
+                if a is not None:
+                    self.assertLessEqual(a.max_delay_ms, 40.0 + 1e-9, (name, st))
 
 
 if __name__ == '__main__':
