@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "experiments"))
 from run_hc_bfs_delay import hc_only                                 # noqa: E402
-from network import build_snapshot, attach_terminals, terminals_of   # noqa: E402
+from network import build_snapshot, attach_terminals, attach_mc_clusters, terminals_of   # noqa: E402
 from simulator import Simulator                                     # noqa: E402
 from solvers import make_solver, base                               # noqa: E402
 from energy import compute_latency_ms                               # noqa: E402
@@ -97,8 +97,12 @@ def isolated(base_cfg, scenario, t_end, strategy="latency"):
             continue
         snap = build_snapshot(t, sim.all_nodes, sim.cfg, scenario)
         attach_terminals(snap, terminals_of(tasks), sim.cfg)
+        attach_mc_clusters(snap, tasks, sim.cfg)
         for tk in tasks:
-            row = {"t": t, "task_id": tk.id, "rate_Gbps": tk.rate_mbps / 1e3,
+            row = {"t": t, "task_id": tk.id, "biz": tk.biz.value, "budget_ms": tk.delay_budget_ms,
+                   "mc_direction": tk.mc_direction, "mc_terminals": tk.mc_terminal_count,
+                   "mc_groups": len(tk.mc_group_weights),
+                   "rate_Gbps": tk.rate_mbps / 1e3,
                    "packet_Mbit": tk.packet_bits / 1e6, "compute_TFLOPS": tk.compute_rate / 1e12}
             for lab, solver in solvers.items():
                 for n in snap.nodes.values():
@@ -167,7 +171,8 @@ def summarize_isolated(rows, strategy="latency"):
                "max_util_p95_%": q([r[f"{lab}|max_util_%"] for r in ok], .95),
                "objective": obj,
                "obj_vs_single_mean_%": 100 * statistics.mean(obj_gain) if obj_gain else float("nan"),
-               "delay_over_budget": sum(r[f"{lab}|total_ms"] > 200 + 1e-6 for r in ok)}
+               "delay_over_budget": sum(r[f"{lab}|total_ms"] > float(r.get("budget_ms", 200)) + 1e-6
+                                        for r in ok)}
         for k in COMPONENTS:
             rec[f"{k}_mean"] = statistics.mean(r[f"{lab}|{k}"] for r in ok)
         out.append(rec)
@@ -195,6 +200,37 @@ def compute_util(sim, m):
     slot_max = [max(v / cap[n] for n, v in load.items()) for load in by_t.values()]
     slot_std = [statistics.pstdev([load.get(n, 0.0) / cap[n] for n in leo]) for load in by_t.values()]
     return 100 * peak_sat, peak_busy, 100 * statistics.mean(slot_max), 100 * statistics.mean(slot_std)
+
+
+def sim_by_biz(lab, m):
+    """完整仿真按业务拆开统计:到达/接受/拒绝/掉线、首次分配时延与能耗、超预算次数、拆分比例。"""
+    hist = m._allocation_history
+    out = []
+    for b in ["LL", "HR", "HC", "MC"]:
+        att = [t for t in m.attempts if t.biz.value == b]
+        if not att:
+            continue
+        ids = {t.id for t in att}
+        budget = att[0].delay_budget_ms
+        init = [r for r in hist if r["event_type"] == "INITIAL" and r["task_id"] in ids]
+        allr = [r for r in hist if r["task_id"] in ids]
+        d = [r["max_delay_ms"] for r in init]
+        rec = {"variant": lab, "biz": b, "budget_ms": budget, "tasks": len(att),
+               "accepted": len(init), "rejected": sum(1 for t, _ in m.rejects if t.biz.value == b),
+               "dropped": len(ids & m.dropped_ids),
+               "accept_%": 100 * len(init) / len(att)}
+        if d:
+            rec.update({"init_delay_mean_ms": statistics.mean(d), "init_delay_p95_ms": q(d, .95),
+                        "all_delay_max_ms": max(r["max_delay_ms"] for r in allr),
+                        "over_budget_allocs": sum(r["max_delay_ms"] > budget + 1e-6 for r in allr),
+                        "init_energy_mean_J": statistics.mean(r["energy_total_J"] for r in init),
+                        "split_alloc_%": 100 * sum(r["n_splits"] > 1 for r in allr) / len(allr),
+                        "splits_mean": statistics.mean(r["n_splits"] for r in allr)})
+        out.append(rec)
+    return out
+
+
+BY_BIZ = []
 
 
 def full_sim(base_cfg, scenario, t_end, strategy="latency"):
@@ -232,6 +268,7 @@ def full_sim(base_cfg, scenario, t_end, strategy="latency"):
             "solve_ms_mean": statistics.mean(m.solve_times_ms),
             "solve_ms_p95": q(m.solve_times_ms, .95), "wall_s": time.perf_counter() - t0,
         })
+        BY_BIZ.extend(sim_by_biz(lab, m))
         m.export(str(Path(OUT) / "sim" / lab))
     return out
 
@@ -258,16 +295,26 @@ def main():
     ap.add_argument("--skip-sim", action="store_true")
     ap.add_argument("--strategy", choices=list(OBJ), default="latency",
                     help="latency 时延最小 / energy 能耗最小 / balance 负载均衡")
+    ap.add_argument("--biz", choices=["HC", "all"], default="HC",
+                    help="HC 只跑大容量业务(默认);all 四类业务 LL/HR/HC/MC 混合")
     args = ap.parse_args()
     OUT = args.out
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
-    base_cfg = hc_only(yaml.safe_load(open(args.config, encoding="utf-8")))
+    raw_cfg = yaml.safe_load(open(args.config, encoding="utf-8"))
+    base_cfg = hc_only(raw_cfg) if args.biz == "HC" else copy.deepcopy(raw_cfg)
     st = args.strategy
 
     rows = isolated(base_cfg, args.scenario, args.t_end, st)
     write_csv(out / "isolated_tasks.csv", rows)
     summ = summarize_isolated(rows, st)
     write_csv(out / "isolated_summary.csv", summ)
+    if args.biz == "all":
+        by = []
+        for b in ["LL", "HR", "HC", "MC"]:
+            sub = [r for r in rows if r["biz"] == b]
+            if sub:
+                by += [{"biz": b, **r} for r in summarize_isolated(sub, st)]
+        write_csv(out / "isolated_summary_by_biz.csv", by)
     if args.omega:
         cfg2 = copy.deepcopy(base_cfg)
         cfg2["traffic"]["qos"]["HC"]["cycles_per_bit_base"] = args.omega
@@ -276,7 +323,9 @@ def main():
         write_csv(out / f"isolated_summary_omega{int(args.omega)}.csv", summarize_isolated(rows2, st))
     if not args.skip_sim:
         write_csv(out / "sim_summary.csv", full_sim(base_cfg, args.scenario, args.t_end, st))
+        write_csv(out / "sim_summary_by_biz.csv", BY_BIZ)
     json.dump({"scenario": args.scenario, "t_end": args.t_end, "omega_extra": args.omega,
+               "biz": args.biz,
                "strategy": st, "split": base_cfg["algorithm"].get("split", {})},
               open(out / "run_meta.json", "w"), indent=2, ensure_ascii=False)
     print(f"结果写入 {out}/")
