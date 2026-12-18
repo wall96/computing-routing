@@ -154,20 +154,56 @@ def compute_bw_per_link(task: Task, path_pre: List[str],
                         path_post_list: List[List[str]]) -> Dict[Tuple[str, str], float]:
     bw: Dict[Tuple[str, str], float] = {}
     r0 = task.rate_mbps
-    for u, v in zip(path_pre[:-1], path_pre[1:]):
+    weights = getattr(task, "mc_group_weights", None)
+    mc_dir = getattr(task, "mc_direction", "")
+    many_to_one = mc_dir == "many_to_one" and weights
+    one_to_many = mc_dir == "one_to_many" and weights
+    for idx, (u, v) in enumerate(zip(path_pre[:-1], path_pre[1:])):
         key = (u, v) if u < v else (v, u)
-        bw[key] = bw.get(key, 0.0) + r0
+        # many_to_one 下:首跳源簇上行 SGL 按源簇总终端数计带宽(多源汇聚),ISL 传聚合流
+        mult = task.mc_terminal_count if (many_to_one and idx == 0) else 1
+        bw[key] = bw.get(key, 0.0) + r0 * mult
     r_post = r0 * task.compression_rho
     for p in path_post_list:
-        for u, v in zip(p[:-1], p[1:]):
+        dst_w = weights.get(p[-1], 1) if (one_to_many and len(p) >= 2) else 1
+        last = len(p) - 2
+        for idx, (u, v) in enumerate(zip(p[:-1], p[1:])):
             key = (u, v) if u < v else (v, u)
-            bw[key] = bw.get(key, 0.0) + r_post
+            # one_to_many 下:ISL 传 1 份压缩流,末跳覆盖卫星 SGL 按覆盖终端数 dst_w 下发
+            mult = dst_w if idx == last else 1
+            bw[key] = bw.get(key, 0.0) + r_post * mult
     return bw
+
+
+def pre_path_tx_energy_J(snapshot: Snapshot, task: Task, path: List[str], bits: float) -> float:
+    """前段路径传输能耗;成簇 N→1 MC 的首跳上行 SGL 按 N 个源终端总传输量计能耗。"""
+    if (getattr(task, "mc_direction", "") == "many_to_one"
+            and getattr(task, "mc_terminal_count", 0) > 1 and len(path) >= 2
+            and path[0] == task.src):
+        lk = snapshot.get_link(path[0], path[1])
+        if lk is None:
+            raise ValueError(f"path 上找不到边 ({path[0]},{path[1]})")
+        return lk.beta * bits * task.mc_terminal_count + path_tx_energy_J(snapshot, path[1:], bits)
+    return path_tx_energy_J(snapshot, path, bits)
 
 
 # ============= 包模型:传输时延 =============
 def _ekey(u: str, v: str) -> Tuple[str, str]:
     return (u, v) if u < v else (v, u)
+
+
+def post_path_tx_energy_J(snapshot: Snapshot, task: Task, path: List[str], bits: float) -> float:
+    """后段路径传输能耗;成簇 1→N MC 的末跳 SGL 按该覆盖卫星下的终端数计传输能耗。"""
+    weights = getattr(task, "mc_group_weights", None)
+    if getattr(task, "mc_direction", "") == "one_to_many" and weights and len(path) >= 2:
+        w = weights.get(path[-1], 1)
+        if w != 1:
+            total = path_tx_energy_J(snapshot, path[:-1], bits)
+            lk = snapshot.get_link(path[-2], path[-1])
+            if lk is None:
+                raise ValueError(f"path 上找不到边 ({path[-2]},{path[-1]})")
+            return total + lk.beta * bits * w
+    return path_tx_energy_J(snapshot, path, bits)
 
 
 def split_edge_bits(task: Task, parts) -> Dict[Tuple[str, str], float]:
@@ -304,8 +340,8 @@ def build_split_allocation(snapshot: Snapshot, task: Task, parts, strategy: str,
                              compute_rate_used=rate, power_used_W=power,
                              compute_latency_ms=tc, finish_ms=f))
         e_comp += compute_energy_J(node, task.cycles_total * share)
-        e_tx += path_tx_energy_J(snapshot, pre, D0 * share)
-        e_tx += sum(path_tx_energy_J(snapshot, p, D0 * share * rho) for p in posts)
+        e_tx += pre_path_tx_energy_J(snapshot, task, pre, D0 * share)
+        e_tx += sum(post_path_tx_energy_J(snapshot, task, p, D0 * share * rho) for p in posts)
 
     main = max(subs, key=lambda s: s.share)
     main_node = snapshot.nodes[main.node]
@@ -374,8 +410,8 @@ def validate_and_build(snapshot: Snapshot, task: Task, node: Node,
         return None
 
     D0 = task.data_volume_bits
-    e_tx = path_tx_energy_J(snapshot, path_pre, D0)
-    e_tx += sum(path_tx_energy_J(snapshot, p, D0 * task.compression_rho) for p in path_post_list)
+    e_tx = pre_path_tx_energy_J(snapshot, task, path_pre, D0)
+    e_tx += sum(post_path_tx_energy_J(snapshot, task, p, D0 * task.compression_rho) for p in path_post_list)
     return Allocation(
         task=task, compute_node=node.id, path_pre=path_pre, path_post=list(path_post_list),
         bw_per_link=bw, compute_node_type=node.type.value, compute_latency_ms=t_comp,

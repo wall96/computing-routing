@@ -113,6 +113,17 @@ class Task:
     # 包模型(方案B):一个业务数据包大小 D(bit)。>0 时时延 = 传播 + 传输(D/速率) + 计算(∝D);
     # 0 表示旧的流式模型(只算传播 + 单块 Lref 计算)
     packet_bits: float = 0.0
+    # 大规模成簇 MC 业务(如 1 源→1000~2000 目的,或 1000~2000 源→1 目的):
+    #   mc_direction: ""(常规) | "one_to_many"(1→N) | "many_to_one"(N→1)
+    #   mc_terminal_count: 多端侧真实终端数量 N (1000~2000)
+    #   mc_cluster_center: 多端侧簇中心 (lat, lon),半径由配置给定
+    #   mc_cluster_ecef:   多端侧全部 N 个终端的 ECEF 坐标矩阵 (N, 3),用于按片真实覆盖聚合到若干覆盖卫星
+    #   mc_group_weights:  本片聚合后每个逻辑接入点(dst_set 或源侧)承载的真实终端数 {node_id: count}
+    mc_direction: str = ""
+    mc_terminal_count: int = 0
+    mc_cluster_center: Optional[Tuple[float, float]] = None
+    mc_cluster_ecef: Optional[object] = field(default=None, repr=False, compare=False)
+    mc_group_weights: Dict[str, int] = field(default_factory=dict)
 
     @property
     def rate_bps(self) -> float:
@@ -120,12 +131,14 @@ class Task:
 
     @property
     def effective_cycles_per_bit(self) -> float:
-        """实际每bit计算量；MC等业务可为每个目的地增加处理。"""
-        return self.cycles_per_bit + len(self.dst_set) * self.cycles_per_bit_per_dst
+        """实际每bit计算量；MC等业务可为每个目的地(或成簇多端数量)增加处理。"""
+        n_multi = self.mc_terminal_count if self.mc_terminal_count > 0 else len(self.dst_set)
+        return self.cycles_per_bit + n_multi * self.cycles_per_bit_per_dst
 
     @property
     def fixed_processing_total_ms(self) -> float:
-        return self.fixed_processing_ms + len(self.dst_set) * self.fixed_processing_ms_per_dst
+        n_multi = self.mc_terminal_count if self.mc_terminal_count > 0 else len(self.dst_set)
+        return self.fixed_processing_ms + n_multi * self.fixed_processing_ms_per_dst
 
     @property
     def t_end(self) -> float:
@@ -202,6 +215,7 @@ class Snapshot:
     endpoint_only: set = field(default_factory=set)      # 只能作路径首/尾、不能中转的节点ID(终端)
     coverage: Dict[str, List[str]] = field(default_factory=dict)  # 终端ID → 当前可见卫星ID
     _adj: Optional[Dict[str, List[str]]] = None
+    _relay_adj: Optional[Dict[str, List[str]]] = None
 
     def can_relay(self, node_id: str, source: str) -> bool:
         """node_id 能否继续向外扩展:终端只允许作为本段路径的起点。"""
@@ -221,3 +235,13 @@ class Snapshot:
                 a.setdefault(v, []).append(u)
             self._adj = a
         return self._adj
+
+    def relay_adj(self) -> Dict[str, List[str]]:
+        """只含非终端(可中转/可计算)邻居的邻接表;终端条目保留其覆盖卫星。"""
+        if self._relay_adj is None:
+            ep = self.endpoint_only
+            self._relay_adj = {
+                u: [v for v in vs if v not in ep]
+                for u, vs in self.adj().items()
+            }
+        return self._relay_adj

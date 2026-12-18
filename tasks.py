@@ -11,7 +11,9 @@ from heapq import heappop, heappush
 import math
 import random
 from typing import List, Dict, Tuple
+import numpy as np
 from models import Task, BizType, NodeType, Snapshot
+from topology import R_EARTH_M
 
 
 def _rate_mbps(rng, cfg) -> float:
@@ -137,11 +139,61 @@ class TaskGenerator:
                 return p
         return src   # 极端情况(源贴着纬度带边界):退化为与源同址
 
+    def _cluster_ecef(self, center: Tuple[float, float], radius_km: float, k: int) -> np.ndarray:
+        """在以 center 为圆心、半径 radius_km 的球冠内向量化均匀采样 k 个终端的 ECEF 坐标 (k, 3)。"""
+        if not hasattr(self, "_cluster_rng"):
+            self._cluster_rng = np.random.default_rng(self.cfg.get("cluster_seed", 3042))
+        rng = self._cluster_rng
+        lat_lo, lat_hi = self._lat_band()
+        p1, l1 = math.radians(center[0]), math.radians(center[1])
+        cos_max = math.cos(min(math.pi, radius_km / 6371.0))
+        sin_p1, cos_p1 = math.sin(p1), math.cos(p1)
+        n = int(k * 1.15) + 32
+        ang = np.arccos(rng.uniform(cos_max, 1.0, size=n))
+        brg = rng.uniform(0.0, 2.0 * math.pi, size=n)
+        sin_d, cos_d = np.sin(ang), np.cos(ang)
+        p2 = np.arcsin(np.clip(sin_p1 * cos_d + cos_p1 * sin_d * np.cos(brg), -1.0, 1.0))
+        lat2 = np.degrees(p2)
+        ok = (lat2 >= lat_lo) & (lat2 <= lat_hi)
+        idx = np.nonzero(ok)[0]
+        if len(idx) >= k:
+            idx = idx[:k]
+            p2 = p2[idx]
+            l2 = l1 + np.arctan2(np.sin(brg[idx]) * sin_d[idx] * cos_p1,
+                                 cos_d[idx] - sin_p1 * np.sin(p2))
+        else:
+            p2_ok = p2[idx]
+            l2_ok = l1 + np.arctan2(np.sin(brg[idx]) * sin_d[idx] * cos_p1,
+                                    cos_d[idx] - sin_p1 * np.sin(p2_ok))
+            pad = k - len(idx)
+            p2 = np.concatenate([p2_ok, np.full(pad, p1)])
+            l2 = np.concatenate([l2_ok, np.full(pad, l1)])
+        cp = np.cos(p2)
+        return np.stack([R_EARTH_M * cp * np.cos(l2), R_EARTH_M * cp * np.sin(l2),
+                         R_EARTH_M * np.sin(p2)], axis=1)
+
     def _terminal_endpoints(self, biz: str, bc: dict):
         src = self._random_ground_point()
         tcfg = self.cfg.get("terminal", {})
-        k = int(bc.get("k_dst", 3)) if biz == "MC" else 1
+        k_cfg = bc.get("k_dst", 3) if biz == "MC" else 1
         max_km = tcfg.get("dst_max_km", {}).get(biz)
+        # 大规模成簇 MC: k_dst 为 [lo, hi] 区间时(如 [1000, 2000]),生成全量 N 个终端的 ECEF 矩阵,
+        # 运行时由 network.attach_mc_clusters 按当前快照覆盖聚合到若干接入卫星
+        if biz == "MC" and isinstance(k_cfg, (list, tuple)):
+            k = self.rng.randint(int(k_cfg[0]), int(k_cfg[1]))
+            radius_km = float(tcfg.get("mc_cluster_radius_km", 300.0))
+            dirs = bc.get("mc_directions", ["one_to_many", "many_to_one"])
+            direction = self.rng.choice(dirs) if isinstance(dirs, (list, tuple)) else str(dirs)
+            center = (self._random_point_near(src, float(max_km)) if max_km
+                      else self._random_ground_point())
+            ecef = self._cluster_ecef(center, radius_km, k)
+            if direction == "many_to_one":
+                # N 源 → 1 目的: center 为源簇中心, src 作为唯一目的坐标
+                return center, [src], {"mc_direction": direction, "mc_terminal_count": k,
+                                       "mc_cluster_center": center, "mc_cluster_ecef": ecef}
+            return src, [center], {"mc_direction": direction, "mc_terminal_count": k,
+                                   "mc_cluster_center": center, "mc_cluster_ecef": ecef}
+        k = int(k_cfg)
         cluster_km = tcfg.get("mc_cluster_radius_km") if k > 1 else None
         if cluster_km:
             # 多目的成簇:先取簇中心,再在簇半径内撒 k 个目的终端
@@ -151,7 +203,7 @@ class TaskGenerator:
         else:
             dsts = [self._random_point_near(src, float(max_km)) if max_km
                     else self._random_ground_point() for _ in range(k)]
-        return src, dsts
+        return src, dsts, None
 
     def _packet_bits(self, bc: dict) -> float:
         """包模型的业务包大小 D(bit);未配置 packet_bits 时为 0(流式模型)。独立随机流。"""
@@ -199,10 +251,10 @@ class TaskGenerator:
             terminal = self.endpoint_mode == "terminal"
             endpoints = [] if terminal else self._endpoint_pool(snapshot, biz_str)
             for _ in range(n):
-                src_coord = dst_coords = None
+                src_coord = dst_coords = mc_meta = None
                 if terminal:
                     # 先抽坐标;终端 ID 依赖 task_id,在下方生成
-                    src_coord, dst_coords = self._terminal_endpoints(biz_str, bc)
+                    src_coord, dst_coords, mc_meta = self._terminal_endpoints(biz_str, bc)
                 else:
                     if len(endpoints) < 2:
                         continue
@@ -215,7 +267,10 @@ class TaskGenerator:
                     else:
                         pool = [x for x in endpoints if x != src]
                     if biz_str == "MC":
-                        dst_set = _pick_distinct(self.rng, pool, bc.get("k_dst", 3), [])
+                        k_cfg = bc.get("k_dst", 3)
+                        k_val = (self.rng.randint(int(k_cfg[0]), int(k_cfg[1]))
+                                 if isinstance(k_cfg, (list, tuple)) else int(k_cfg))
+                        dst_set = _pick_distinct(self.rng, pool, k_val, [])
                         if not dst_set:
                             continue
                     else:
@@ -251,9 +306,11 @@ class TaskGenerator:
                     dst_set = [f"UT-{task_id}-D{i}" for i in range(len(dst_coords))]
                 omega_base = float(bc.get("cycles_per_bit_base", bc.get("cycles_per_bit", 0.0)))
                 omega_per_dst = float(bc.get("cycles_per_bit_per_dst", 0.0))
-                omega_eff = omega_base + len(dst_set) * omega_per_dst
+                n_multi = mc_meta["mc_terminal_count"] if mc_meta else len(dst_set)
+                omega_eff = omega_base + n_multi * omega_per_dst
                 data_bits = rate * 1e6 * dur
                 rho = max(1e-3, min(1.0, float(bc.get("compression_rho", 1.0))))
+                tk_kwargs = dict(mc_meta) if mc_meta else {}
                 out.append(Task(
                     id=task_id, src=src, dst_set=dst_set,
                     biz=BizType(biz_str), priority=int(bc["priority"]), mode=bc["mode"],
@@ -269,6 +326,7 @@ class TaskGenerator:
                     compute_rate=rate * 1e6 * omega_eff,   # equivalent op/s
                     src_coord=src_coord, dst_coords=dst_coords,
                     packet_bits=self._packet_bits(bc),
+                    **tk_kwargs,
                 ))
                 self.duration_adjustments.append(dict(task_id=task_id,biz=biz_str,
                     arrival_t=arrival,sampled_duration_s=sampled_duration,

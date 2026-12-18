@@ -24,6 +24,7 @@ import numpy as np
 from scipy.optimize import linprog
 
 from models import Snapshot, Task, Allocation
+from solvers import base
 from solvers.base import Solver, INF
 from solvers.split_common import (Cand, build_groups, try_build, best_single, better,
                                   split_settings, check_strategy, _edges)
@@ -55,11 +56,8 @@ def solve_prefix_lp(snapshot: Snapshot, task: Task, cands: List[Cand], mode: str
         coef *= 1000.0 / (snapshot.get_link(*e).bw_total_mbps * 1e6)
     bw_coef: Dict[Tuple[str, str], np.ndarray] = {}
     for k, c in enumerate(cands):
-        for e in _edges(c.pre):
-            bw_coef.setdefault(e, np.zeros(m))[k] += r0
-        for p in c.posts:
-            for e in _edges(p):
-                bw_coef.setdefault(e, np.zeros(m))[k] += r0 * rho
+        for e, need in base.compute_bw_per_link(task, c.pre, c.posts).items():
+            bw_coef.setdefault(e, np.zeros(m))[k] += need
 
     rows, rhs = [], []
 

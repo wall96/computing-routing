@@ -6,7 +6,7 @@ from typing import List, Optional
 
 from models import Node, Snapshot, Task, BizType, NodeType
 from topology import build_shell, build_geo, build_ground
-from network import build_snapshot, attach_terminals, terminals_of
+from network import build_snapshot, attach_terminals, attach_mc_clusters, terminals_of
 from tasks import TaskGenerator
 from resources import ResourceLedger
 from metrics import Metrics
@@ -67,6 +67,7 @@ class Simulator:
     def attach_terminals(self, snapshot, tasks):
         if self.cfg["traffic"].get("endpoint_mode") == "terminal":
             attach_terminals(snapshot, terminals_of(tasks), self.cfg)
+            attach_mc_clusters(snapshot, tasks, self.cfg)
 
     def _solve(self, snapshot, task) -> Optional[object]:
         t0 = time.perf_counter()

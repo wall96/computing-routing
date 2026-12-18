@@ -73,15 +73,13 @@ def tx_dijkstra(snapshot: Snapshot, source: str, task: Task, bits: float, budget
     budget = task.delay_budget_ms if budget is None else budget
     dist: Dict[str, float] = {source: 0.0}
     prev: Dict[str, str] = {}
-    adj = snapshot.adj()
+    adj = snapshot.relay_adj()
     pq = [(0.0, source)]
     while pq:
         d, u = heappop(pq)
         if d > dist.get(u, INF):
             continue
-        if not snapshot.can_relay(u, source):
-            continue
-        for v in adj.get(u, []):
+        for v in adj.get(u, ()):
             lk = snapshot.get_link(u, v)
             if lk is None or not lk.alive or lk.bw_remain_mbps <= 1e-6:
                 continue
@@ -170,7 +168,7 @@ def _make_cand(snapshot, task, n, pre, access, head, post, enforce_energy) -> Op
     D0 = task.data_volume_bits
     up = pre[:pre.index(access) + 1]
     e_var = (compute_energy_J(n, task.cycles_total) + path_tx_energy_J(snapshot, isl, D0)
-             + sum(path_tx_energy_J(snapshot, p, D0 * rho) for p in posts))
+             + sum(base.post_path_tx_energy_J(snapshot, task, p, D0 * rho) for p in posts))
     c = Cand(node=n, pre=pre, posts=posts, access=access, head=head,
              prop_isl=base.path_delay(snapshot, isl),
              prop_posts=[base.path_delay(snapshot, p) for p in posts],
@@ -179,7 +177,7 @@ def _make_cand(snapshot, task, n, pre, access, head, post, enforce_energy) -> Op
              tx_posts=[_bottleneck_tx_ms(snapshot, p, D * rho) for p in posts],
              node_cap=node_cap, bw_cap=bw_cap,
              branch=isl[1] if len(isl) > 1 else access,
-             e_up=path_tx_energy_J(snapshot, up, D0), e_var=e_var,
+             e_up=base.pre_path_tx_energy_J(snapshot, task, up, D0), e_var=e_var,
              util=max(0.0, 1.0 - n.capacity_remain / n.capacity_total),
              du=task.compute_rate / n.capacity_total)
     if c.d < task.delay_budget_ms and c.cap > 1e-9:
