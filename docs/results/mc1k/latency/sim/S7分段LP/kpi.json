@@ -1,0 +1,49 @@
+{
+  "meta": {
+    "scenario": 1,
+    "strategy": "latency",
+    "solver": "S7",
+    "endpoint_mode": "terminal"
+  },
+  "total_arrived": 2198,
+  "total_accepted": 2198,
+  "total_dropped": 0,
+  "total_rejected": 0,
+  "preemptions": 0,
+  "migrations": 34822,
+  "reroutes": 60009,
+  "max_concurrency": 1048,
+  "qos_rate_overall": 1.0,
+  "qos_rate_by_biz": {
+    "LL": 1.0,
+    "HC": 1.0,
+    "MC": 1.0,
+    "HR": 1.0
+  },
+  "accept_rate_by_biz": {
+    "LL": 1.0,
+    "HC": 1.0,
+    "MC": 1.0,
+    "HR": 1.0
+  },
+  "total_energy_J": 13500367.607609984,
+  "compute_energy_J": 805762.4396008706,
+  "tx_energy_J": 12694605.1680091,
+  "avg_energy_per_task_J": 6142.114471160138,
+  "energy_by_biz_J": {
+    "LL": 1777.244429271416,
+    "HC": 13256841.300959596,
+    "MC": 241722.554388194,
+    "HR": 26.507832922183482
+  },
+  "avg_compression_savings": 0.8852502274795252,
+  "compute_node_type_dist": {
+    "LEO": 2198
+  },
+  "avg_compute_latency_ms": 18.309732176499022,
+  "compute_latency_ratio": 0.2416935352274954,
+  "avg_pre_hops": 2.997270245677889,
+  "avg_post_hops": 5.404170457992113,
+  "solve_ms_p50": 30.704709000019648,
+  "solve_ms_p99": 141.92216699984783
+}
