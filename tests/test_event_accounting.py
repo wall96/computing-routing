@@ -35,13 +35,15 @@ class TinySimulator(Simulator):
 class EventAccountingTest(unittest.TestCase):
     def test_true_arrivals_releases_cross_slot_and_horizon_energy(self):
         cfg=yaml.safe_load((Path(__file__).resolve().parents[1]/'config.yaml').read_text(encoding='utf-8'))
+        cfg['traffic']['endpoint_mode']='satellite'   # 任务端点直接是 tiny_snapshot 中的卫星
+        cfg['constellation']['enforce_max_concurrency']=True
         cfg['constellation']['scenario_max_concurrency'][1]=1
         cfg['algorithm']['latency_lazy_candidates']=True
         cfg['simulation'].update(t_start_sec=0,t_end_sec=60,slot_sec=30,event_driven_within_slot=True)
         tasks=[demand('A',5,8),demand('B',14,20),demand('C',16,2),demand('D',42,40)]
         with tempfile.TemporaryDirectory() as out:
             cfg['simulation']['event_output_dir']=out
-            sim=TinySimulator(cfg,scenario=1,no_scale=True)
+            sim=TinySimulator(cfg,scenario=1)
             class Generator:
                 def gen_for_slot(self,t,i,snapshot=None):
                     return [x for x in tasks if t<=x.arrival_t<t+30]

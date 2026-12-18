@@ -14,11 +14,11 @@ def bfs(snapshot: Snapshot, src: str, task: Task, rate_req: float):
     """按跳数的单源;边仅要求 alive 且带宽够 rate_req(粗过滤)。返回 dist(hops), prev。"""
     dist: Dict[str, int] = {src: 0}
     prev: Dict[str, str] = {}
-    adj = snapshot.adj()
+    adj = snapshot.relay_adj()
     q = deque([src])
     while q:
         u = q.popleft()
-        for v in adj.get(u, []):
+        for v in adj.get(u, ()):
             if v in dist:
                 continue
             lk = snapshot.get_link(u, v)

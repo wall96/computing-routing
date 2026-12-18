@@ -1,0 +1,15 @@
+{
+  "scenario": 1,
+  "t_end": 3600.0,
+  "omega_extra": null,
+  "biz": "all",
+  "strategy": "latency",
+  "split": {
+    "max_splits": 0,
+    "overhead_s_per_Tbit": 0.01,
+    "min_gain_ms": 0.0,
+    "max_access": 3,
+    "lp_max_candidates": 12,
+    "lp_per_uplink": 2
+  }
+}

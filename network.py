@@ -11,7 +11,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 from models import Node, Link, LinkType, NodeType, Snapshot
-from topology import position_ecef, R_EARTH_M
+from topology import position_ecef, R_EARTH_M, _geodetic_to_ecef_m
 
 LIGHT_SPEED = 299_792_458.0
 ISL_REF_DIST_M = 5_000_000.0     # ISL 时变参考距离
@@ -215,6 +215,8 @@ def scenario_config(cfg: dict, scenario: int):
         eligible = {"LEO"}
     elif scenario == 2:
         eligible = {"LEO", "EDGE", "DC"}
+    elif scenario == 4:
+        eligible = {"LEO", "DC"}          # LEO 星上算力 + 地面算力中心
     else:
         eligible = {"LEO", "GEO"}
     return set(shells), use_geo, ground_form, eligible
@@ -238,7 +240,7 @@ def select_nodes(all_nodes: List[Node], cfg: dict, scenario: int) -> Tuple[List[
             if ground_form in ("edge_access", "compute_only"):
                 out.append(n)
         elif n.type == NodeType.DC:
-            if ground_form in ("edge_access", "compute_only") and use_dc:
+            if ground_form in ("edge_access", "compute_only", "dc_only") and use_dc:
                 out.append(n)
     return out, eligible
 
@@ -281,3 +283,206 @@ def build_snapshot(t_sec: float, all_nodes: List[Node], cfg: dict, scenario: int
             continue
         links_dict[key] = lk
     return Snapshot(t=t_sec, nodes=nodes_dict, links=links_dict, compute_eligible=eligible)
+
+
+# ============= 地面终端接入 =============
+def _sat_table(snapshot: Snapshot, cfg: dict):
+    """本快照卫星 ID / ECEF 位置矩阵 / 最小仰角,按快照缓存。"""
+    cache = getattr(snapshot, "_sat_table", None)
+    if cache is not None:
+        return cache
+    lp = cfg["link_params"]
+    min_elev = {NodeType.LEO: lp["sgl_leo"]["min_elevation_deg"],
+                NodeType.GEO: lp["sgl_geo"]["min_elevation_deg"]}
+    sats = [n for n in snapshot.nodes.values() if n.type in min_elev]
+    ids = [n.id for n in sats]
+    pos = (np.stack([position_ecef(n, snapshot.t) for n in sats])
+           if sats else np.zeros((0, 3)))
+    thr = np.array([min_elev[n.type] for n in sats])
+    snapshot._sat_table = (ids, pos, thr)
+    return snapshot._sat_table
+
+
+def satellite_coverage(snapshot: Snapshot, lat: float, lon: float, cfg: dict
+                       ) -> List[Tuple[str, float]]:
+    """返回当前快照中覆盖 (lat, lon) 的卫星 [(sat_id, 仰角deg)],按仰角降序。
+
+    覆盖判据与 SGL 一致:LEO 仰角 ≥ sgl_leo.min_elevation_deg,GEO ≥ sgl_geo.min_elevation_deg。
+    """
+    ids, pos, thr = _sat_table(snapshot, cfg)
+    if not ids:
+        return []
+    gpos = _geodetic_to_ecef_m(lat, lon, 0.0)
+    los = pos - gpos
+    zenith = gpos / np.linalg.norm(gpos)
+    # 用逐元素乘加而非 @:macOS Accelerate 的 matmul 会误报浮点警告
+    cos_zen = np.clip((los * zenith).sum(axis=1) / np.linalg.norm(los, axis=1), -1.0, 1.0)
+    elev = 90.0 - np.degrees(np.arccos(cos_zen))
+    out = [(ids[i], float(elev[i])) for i in np.nonzero(elev >= thr)[0]]
+    out.sort(key=lambda x: -x[1])
+    return out
+
+
+def attach_terminals(snapshot: Snapshot, terminals: List[Tuple[str, float, float]],
+                     cfg: dict) -> None:
+    """把地面终端 [(id, lat, lon)] 挂到快照:先算卫星覆盖,再为每颗可见卫星建一条 SGL。
+
+    终端算力为 0、不在 compute_eligible 中,且登记到 endpoint_only,
+    求解器只能把它当作路径起点/终点,不能经它在卫星间中转。
+    """
+    beta_map = cfg["energy_link_beta_J_per_bit"]
+    lp = cfg["link_params"]
+    ch = cfg.get("channel", {})
+    tv = ch.get("time_varying", True)
+    sgl_floor = ch.get("sgl_rate_floor", 0.4)
+    sgl = {NodeType.LEO: (lp["sgl_leo"], LinkType.SGL_LEO, beta_map["SGL_LEO"]),
+           NodeType.GEO: (lp["sgl_geo"], LinkType.SGL_GEO, beta_map["SGL_GEO"])}
+    ids, pos, _ = _sat_table(snapshot, cfg)
+    row = {sid: i for i, sid in enumerate(ids)}
+    for tid, lat, lon in terminals:
+        if tid in snapshot.nodes:
+            continue
+        gpos = _geodetic_to_ecef_m(lat, lon, 0.0)
+        covered = []
+        for sid, elev in satellite_coverage(snapshot, lat, lon, cfg):
+            sat = snapshot.nodes[sid]
+            lcfg, ltype, beta = sgl[sat.type]
+            spos = pos[row[sid]]
+            lk = _mk_link(sid, tid, ltype, lcfg["bw_mbps"], lcfg["loss_rate"], lcfg["jitter_ms"],
+                          beta, _delay_ms(spos, gpos),
+                          _sgl_factor(elev, lcfg["min_elevation_deg"], sgl_floor, tv))
+            snapshot.links[snapshot.link_key(sid, tid)] = lk
+            covered.append(sid)
+        # 覆盖计算用的是挂接前的卫星表,终端节点最后再加入
+        snapshot.nodes[tid] = Node(id=tid, type=NodeType.TERMINAL, capacity_total=0.0,
+                                   capacity_remain=0.0, eta=0.0, power_budget_W=0.0,
+                                   power_remain_W=0.0, lat=lat, lon=lon)
+        snapshot.endpoint_only.add(tid)
+        snapshot.coverage[tid] = covered
+    snapshot._adj = None
+    snapshot._relay_adj = None
+
+
+def attach_mc_clusters(snapshot: Snapshot, tasks, cfg: dict) -> None:
+    """将大规模成簇 MC 任务的 N(1000~2000)个终端按本片真实卫星覆盖聚合到若干覆盖卫星。
+
+    对每个成簇 MC 任务:
+      1. 向量化计算簇内全部 N 个终端对附近卫星的仰角,每个终端归属其最高仰角覆盖卫星;
+      2. 对每颗承载了终端的覆盖卫星 g,记入该卫星下服务的终端数 n_g、最远传播时延与最低仰角(保守);
+      3. one_to_many(1→N):为每颗覆盖卫星建一个逻辑目的群组终端 UT-{tid}-G{i}(直连该卫星),
+         动态更新 task.dst_set 与 task.mc_group_weights;
+      4. many_to_one(N→1):单逻辑源终端 UT-{tid}-S 仅连接实际承载源簇的这几颗覆盖卫星,
+         链接参数取各自子簇内最远时延/最低仰角,并记录各卫星承载的源终端数到 task.mc_group_weights。
+    """
+    clustered = [tk for tk in tasks if getattr(tk, "mc_cluster_ecef", None) is not None]
+    if not clustered:
+        return
+    beta_map = cfg["energy_link_beta_J_per_bit"]
+    lp = cfg["link_params"]
+    ch = cfg.get("channel", {})
+    tv = ch.get("time_varying", True)
+    sgl_floor = ch.get("sgl_rate_floor", 0.4)
+    sgl = {NodeType.LEO: (lp["sgl_leo"], LinkType.SGL_LEO, beta_map["SGL_LEO"]),
+           NodeType.GEO: (lp["sgl_geo"], LinkType.SGL_GEO, beta_map["SGL_GEO"])}
+    ids, pos, thr = _sat_table(snapshot, cfg)
+    if not ids:
+        return
+    single_terms: List[Tuple[str, float, float]] = []
+    for tk in clustered:
+        gpos = tk.mc_cluster_ecef
+        center = tk.mc_cluster_center
+        cpos = _geodetic_to_ecef_m(center[0], center[1], 0.0)
+        # 550 km 轨道 20° 仰角视距 ~1300 km,加 300 km 簇半径,2600 km 足够覆盖全部 LEO 可见星
+        # GEO 等高轨星不剪枝
+        dists_c = np.linalg.norm(pos - cpos, axis=1)
+        cand = np.nonzero((dists_c < 2_600_000.0) | (thr < 10.0))[0]
+        if len(cand) == 0:
+            cand = np.arange(len(ids))
+        cpos_s = pos[cand]
+        cthr_s = thr[cand]
+        s_norm2 = (cpos_s * cpos_s).sum(axis=1)
+        # 使用 einsum 避免 macOS Accelerate matmul 的误报浮点警告
+        sg = np.einsum("ij,kj->ik", gpos, cpos_s)
+        ln = np.sqrt(np.maximum(1.0, s_norm2[None, :] + R_EARTH_M * R_EARTH_M - 2.0 * sg))
+        cos_z = np.clip((sg / R_EARTH_M - R_EARTH_M) / ln, -1.0, 1.0)
+        elev = 90.0 - np.degrees(np.arccos(cos_z))
+        valid = elev >= cthr_s[None, :]
+        # 每个终端选择仰角最高的可见卫星;无覆盖终端记为 -1
+        masked = np.where(valid, elev, -1e9)
+        best_local = np.argmax(masked, axis=1)
+        best_elev = masked[np.arange(len(gpos)), best_local]
+        has_cov = best_elev > -1e8
+        groups = []
+        if has_cov.all():
+            for bl in np.unique(best_local):
+                sel = best_local == bl
+                sid = ids[int(cand[int(bl)])]
+                cnt = int(sel.sum())
+                worst_delay = float(ln[sel, int(bl)].max()) / LIGHT_SPEED * 1000.0
+                worst_elev = float(elev[sel, int(bl)].min())
+                groups.append((sid, cnt, worst_delay, worst_elev))
+            groups.sort(key=lambda x: (-x[1], x[0]))
+
+        tk.mc_group_weights = {}
+        if tk.mc_direction == "one_to_many":
+            single_terms.append((tk.src, *tk.src_coord))
+            if not groups:
+                gid = f"UT-{tk.id}-G0"
+                tk.dst_set = [gid]
+                snapshot.nodes[gid] = Node(id=gid, type=NodeType.TERMINAL, capacity_total=0.0,
+                                           capacity_remain=0.0, eta=0.0, power_budget_W=0.0,
+                                           power_remain_W=0.0, lat=center[0], lon=center[1])
+                snapshot.endpoint_only.add(gid)
+                snapshot.coverage[gid] = []
+                continue
+            dst_ids = []
+            for gi, (sid, cnt, worst_delay, worst_elev) in enumerate(groups):
+                gid = f"UT-{tk.id}-G{gi}"
+                dst_ids.append(gid)
+                tk.mc_group_weights[gid] = cnt
+                sat = snapshot.nodes[sid]
+                lcfg, ltype, beta = sgl[sat.type]
+                lk = _mk_link(sid, gid, ltype, lcfg["bw_mbps"], lcfg["loss_rate"],
+                              lcfg["jitter_ms"], beta, worst_delay,
+                              _sgl_factor(worst_elev, lcfg["min_elevation_deg"], sgl_floor, tv))
+                snapshot.links[snapshot.link_key(sid, gid)] = lk
+                snapshot.nodes[gid] = Node(id=gid, type=NodeType.TERMINAL, capacity_total=0.0,
+                                           capacity_remain=0.0, eta=0.0, power_budget_W=0.0,
+                                           power_remain_W=0.0, lat=center[0], lon=center[1])
+                snapshot.endpoint_only.add(gid)
+                snapshot.coverage[gid] = [sid]
+            tk.dst_set = dst_ids
+        else:
+            # many_to_one (N 源 → 1 目的): 逻辑源节点直连承载源簇的几颗覆盖卫星
+            single_terms.append((tk.dst_set[0], *tk.dst_coords[0]))
+            covered = []
+            for sid, cnt, worst_delay, worst_elev in groups:
+                tk.mc_group_weights[sid] = cnt
+                sat = snapshot.nodes[sid]
+                lcfg, ltype, beta = sgl[sat.type]
+                lk = _mk_link(sid, tk.src, ltype, lcfg["bw_mbps"], lcfg["loss_rate"],
+                              lcfg["jitter_ms"], beta, worst_delay,
+                              _sgl_factor(worst_elev, lcfg["min_elevation_deg"], sgl_floor, tv))
+                snapshot.links[snapshot.link_key(sid, tk.src)] = lk
+                covered.append(sid)
+            snapshot.nodes[tk.src] = Node(id=tk.src, type=NodeType.TERMINAL, capacity_total=0.0,
+                                          capacity_remain=0.0, eta=0.0, power_budget_W=0.0,
+                                          power_remain_W=0.0, lat=center[0], lon=center[1])
+            snapshot.endpoint_only.add(tk.src)
+            snapshot.coverage[tk.src] = covered
+    if single_terms:
+        attach_terminals(snapshot, single_terms, cfg)
+    snapshot._adj = None
+    snapshot._relay_adj = None
+
+
+def terminals_of(tasks) -> List[Tuple[str, float, float]]:
+    """从任务中收集需要挂接的常规终端 (id, lat, lon)(成簇 MC 任务由 attach_mc_clusters 处理)。"""
+    out = []
+    for tk in tasks:
+        if tk.src_coord is None or getattr(tk, "mc_cluster_ecef", None) is not None:
+            continue
+        out.append((tk.src, *tk.src_coord))
+        for dst, coord in zip(tk.dst_set, tk.dst_coords or []):
+            out.append((dst, *coord))
+    return out

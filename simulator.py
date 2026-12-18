@@ -1,11 +1,12 @@
 """主仿真循环:时间片驱动 + 任务调度 + 资源簿记 + KPI(《设计文档》§10)。"""
 from __future__ import annotations
+import random
 import time
 from typing import List, Optional
 
 from models import Node, Snapshot, Task, BizType, NodeType
 from topology import build_shell, build_geo, build_ground
-from network import build_snapshot
+from network import build_snapshot, attach_terminals, attach_mc_clusters, terminals_of
 from tasks import TaskGenerator
 from resources import ResourceLedger
 from metrics import Metrics
@@ -13,7 +14,7 @@ from solvers import make_solver
 
 
 class Simulator:
-    def __init__(self, cfg: dict, scenario=None, strategy=None, solver=None, no_scale=False):
+    def __init__(self, cfg: dict, scenario=None, strategy=None, solver=None):
         self.cfg = cfg
         self.sim = cfg["simulation"]
         self.scenario = int(scenario if scenario is not None else self.sim["scenario"])
@@ -22,9 +23,10 @@ class Simulator:
         self.slot = float(self.sim["slot_sec"])
         self.t_start = float(self.sim["t_start_sec"])
         self.t_end = float(self.sim["t_end_sec"])
-        self.no_scale = no_scale
+        # 并发上限只在 enforce_max_concurrency=true 时生效;默认超过上限也正常服务
         self.max_concurrency = int(cfg["constellation"].get(
-            "scenario_max_concurrency", {}).get(self.scenario, 0))
+            "scenario_max_concurrency", {}).get(self.scenario, 0)) \
+            if cfg["constellation"].get("enforce_max_concurrency", False) else 0
 
         self.all_nodes = self._build_nodes()
         access = [(n.id, n.lat, n.lon) for n in self.all_nodes if n.type == NodeType.ACCESS]
@@ -43,17 +45,29 @@ class Simulator:
         cap = self.cfg["compute_capacity_tflops"]
         eta = self.cfg["energy_compute_eta_J_per_cycle"]
         pw = self.cfg["compute_power_budget_W"]
-        scale = self.cfg.get("scale", {})
-        cap_pp = None
-        if scale.get("enabled", True) and not self.no_scale:
-            cap_pp = scale.get("plane_cap")
         nodes: List[Node] = []
+        # 星上算力为区间时每颗星独立抽取;独立随机流,不影响任务生成
+        cap_rng = random.Random(int(self.cfg.get("compute_capacity_seed", 7)))
         for shell in self.cfg["constellation"]["shells"]:
-            nodes += build_shell(shell, cap["LEO"], eta["LEO"], pw["LEO"], cap_pp)
+            nodes += build_shell(shell, cap["LEO"], eta["LEO"], pw["LEO"], rng=cap_rng)
         geo = self.cfg["constellation"]["geo"]
-        nodes += build_geo(geo["longitudes_deg"], cap["GEO"], eta["GEO"], pw["GEO"])
+        nodes += build_geo(geo["longitudes_deg"], cap["GEO"], eta["GEO"], pw["GEO"], rng=cap_rng)
         nodes += build_ground(self.cfg["ground"]["stations"], cap, eta, pw)
         return nodes
+
+    @staticmethod
+    def reject_reason(snapshot, task) -> str:
+        """无可行解时细分原因:终端不在任何卫星覆盖内 / 其它约束不可行。"""
+        if task.src in snapshot.coverage and not snapshot.coverage[task.src]:
+            return "src_no_coverage"
+        if any(d in snapshot.coverage and not snapshot.coverage[d] for d in task.dst_set):
+            return "dst_no_coverage"
+        return "no_feasible"
+
+    def attach_terminals(self, snapshot, tasks):
+        if self.cfg["traffic"].get("endpoint_mode") == "terminal":
+            attach_terminals(snapshot, terminals_of(tasks), self.cfg)
+            attach_mc_clusters(snapshot, tasks, self.cfg)
 
     def _solve(self, snapshot, task) -> Optional[object]:
         t0 = time.perf_counter()
@@ -97,6 +111,8 @@ class Simulator:
             new_tasks = self.gen.gen_for_slot(t, slot_idx, snapshot=snapshot)
             for tk in new_tasks:
                 self.metrics.record_attempt(tk, generated_slot=slot_idx, scheduled_t=t)
+            # 地面终端:按本片卫星位置重算覆盖并接入(存续任务也要重新接入)
+            self.attach_terminals(snapshot, [a.task for a in self.ledger.active] + new_tasks)
 
             rerouted = reroute_failed = 0
             acc = rej = 0
@@ -125,7 +141,7 @@ class Simulator:
                     new = self._solve(snapshot, task)
                     if new is None:
                         if old is None:
-                            self.metrics.record_reject(task, "no_feasible")
+                            self.metrics.record_reject(task, self.reject_reason(snapshot, task))
                             rej += 1
                         else:
                             self.metrics.record_drop(old)
@@ -167,7 +183,7 @@ class Simulator:
                     if self._schedule_task(snapshot, tk, t):
                         acc += 1
                     else:
-                        self.metrics.record_reject(tk, "no_feasible")
+                        self.metrics.record_reject(tk, self.reject_reason(snapshot, tk))
                         rej += 1
 
             self.metrics.record_slot(t, snapshot, acc, rej, len(self.ledger.active),
